@@ -1,1 +1,105 @@
 
+name: Build Turnip (A730 test)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: "Mesa tag/branch (khali = latest stable)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: normal
+            lto: "false"
+            cflags: ""
+          - variant: optimized
+            lto: "true"
+            cflags: "-O3,-mtune=cortex-a710"
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build flex bison glslang-tools pkg-config zip
+          pip install --break-system-packages meson mako pyyaml packaging
+
+      - name: Get Mesa
+        run: |
+          URL=https://gitlab.freedesktop.org/mesa/mesa.git
+          REF="${{ inputs.mesa_ref }}"
+          if [ -z "$REF" ]; then
+            REF=$(git ls-remote --tags --refs "$URL" 'mesa-*' | sed 's#.*/##' \
+              | grep -E '^mesa-[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          fi
+          echo "REF=$REF" >> "$GITHUB_ENV"
+          git clone --depth 1 --branch "$REF" "$URL" mesa
+
+      - name: Build
+        run: |
+          BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cat > cross.txt <<EOF
+          [binaries]
+          ar = '$BIN/llvm-ar'
+          c = ['$BIN/aarch64-linux-android34-clang']
+          cpp = ['$BIN/aarch64-linux-android34-clang++', '-static-libstdc++']
+          c_ld = 'lld'
+          cpp_ld = 'lld'
+          strip = '$BIN/llvm-strip'
+          pkg-config = '/bin/false'
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          EOF
+          meson setup build mesa --cross-file cross.txt \
+            -Dbuildtype=release \
+            -Db_lto=${{ matrix.lto }} \
+            -Dc_args="${{ matrix.cflags }}" \
+            -Dcpp_args="${{ matrix.cflags }}" \
+            -Dplatforms=android \
+            -Dplatform-sdk-version=34 \
+            -Dandroid-stub=true \
+            -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kmds=kgsl \
+            -Dgallium-drivers= \
+            -Dopengl=false \
+            -Degl=disabled \
+            -Dgbm=disabled \
+            -Dglx=disabled \
+            -Dllvm=disabled \
+            -Dzstd=disabled \
+            -Dxmlconfig=disabled
+          ninja -C build
+          mkdir out
+          cp build/src/freedreno/vulkan/libvulkan_freedreno.so out/
+          "$BIN/llvm-strip" out/libvulkan_freedreno.so
+
+      - name: Package
+        run: |
+          cat > out/meta.json <<EOF
+          {
+            "schemaVersion": 1,
+            "name": "Turnip $REF ${{ matrix.variant }}",
+            "description": "Test build for Adreno 730",
+            "author": "Ismail",
+            "packageVersion": "1",
+            "vendor": "Mesa",
+            "driverVersion": "$REF",
+            "minApi": 28,
+            "libraryName": "libvulkan_freedreno.so"
+          }
+          EOF
+          cd out && zip -9 ../turnip-${{ matrix.variant }}.zip *
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: turnip-${{ matrix.variant }}
+          path: turnip-${{ matrix.variant }}.zip
